@@ -1,0 +1,564 @@
+name: NBA Matrix
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 0-8,12,16,20 * * *'
+  push:
+    branches: [main]
+    paths-ignore: ['history/**']
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: nba-form
+  cancel-in-progress: false
+jobs:
+  collect:
+    if: github.repository == 'deweyker/nba-matrix-web'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installer les sources manquantes
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p site
+          if [ ! -e build.py ]; then
+          cat > build.py <<'NBA_END'
+          """Forme NBA. Les dates sportives suivent New York, les horodatages sont UTC."""
+          import json, io, time, re
+          from collections import Counter
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request, urlopen
+          import pandas as pd
+
+          UTC = timezone.utc
+          now = datetime.now(UTC)
+          east = ZoneInfo("America/New_York")
+          today = now.astimezone(east).date()
+          year = today.year + int(today.month >= 10)
+          cdn = "https://cdn.nba.com/static/json/"
+          base = "https://basketball-data.billmill.org/nba/stats/"
+          fields = ["pts","reb","ast","fg3m","stl","blk"]
+          east_codes = "ATL BOS BKN CHA CHI CLE DET IND MIA MIL NYK ORL PHI TOR WAS".split()
+          history = Path("history")
+
+          def need(ok, reason):
+              if not ok:
+                  raise ValueError(reason)
+
+          def get(url):
+              for attempt in range(3):
+                  try:
+                      req = Request(url, headers={"User-Agent":"Mozilla/5.0","Referer":"https://www.nba.com/","Accept":"*/*"})
+                      with urlopen(req, timeout=18) as response:
+                          return response.read()
+                  except Exception:
+                      if attempt == 2:
+                          raise
+                      time.sleep(2**attempt)
+
+          def dataset(name):
+              return pd.read_parquet(io.BytesIO(get(f"{base}{name}/season={year}/data.parquet")))
+
+          def ident(v):
+              x = str(v).removesuffix(".0")
+              need(x.isdigit() and int(x)>0, "Identifiant invalide")
+              return x
+
+          def count(v):
+              n = int(v)
+              need(n == float(v) and n >= 0, "Statistique invalide")
+              return n
+
+          def line(player, team, minutes, values):
+              need(0 < minutes <= 110 and len(values)==6, "Minutes ou catégories invalides")
+              v = list(map(count, values))
+              need(3*v[3]<=v[0], "Points incohérents")
+              k = sum(v[i]>=10 for i in [0,1,2,4,5])
+              return dict(player_id=ident(player), team_id=ident(team), min=round(minutes,5),
+                          **dict(zip(fields,v)), dd2=int(k>=2), td3=int(k>=3))
+
+          def check_game(g):
+              rows = g["rows"]
+              need(len({p["player_id"] for p in rows})==len(rows), "Joueur en double")
+              ids = [g["home_team_id"],g["away_team_id"]]
+              need(len(set(ids))==2 and set(ids)=={p["team_id"] for p in rows}, "Équipes")
+              need(len(g["scores"])==2 and g["scores"][0]!=g["scores"][1], "Score final")
+              totals=[]
+              for tid, score in zip(ids,g["scores"]):
+                  side = [p for p in rows if p["team_id"]==tid]
+                  need(len(side)>=5 and sum(p["pts"] for p in side)==score, "Somme des points")
+                  total=sum(p["min"] for p in side)
+                  need(abs(total-(240+25*max(0,round((total-240)/25))))<2, "Minutes incomplètes")
+                  totals.append(total)
+              need(abs(totals[0]-totals[1])<2, "Minutes divergentes")
+              return g
+
+          def fixture(gid,tip,h,a):
+              tip=pd.to_datetime(tip,utc=True)
+              return dict(game_id=gid,tip=tip.isoformat(),game_date=str(tip.astimezone(east).date()),
+                          home_team_id=ident(h),away_team_id=ident(a))
+
+          def calendar(teams):
+              for suffix in ["scheduleLeagueV2_1.json","scheduleLeagueV2.json",None]:
+                  try:
+                      if suffix:
+                          days=json.loads(get(cdn+"staticData/"+suffix))["leagueSchedule"]["gameDates"]
+                          seq=((g["gameId"],g["gameDateTimeUTC"],g["homeTeam"]["teamId"],g["awayTeam"]["teamId"],g["gameStatus"],g.get("gameStatusText",""))
+                               for d in days for g in d["games"])
+                      else:
+                          seq=((g.game_id,g.start_time,g.home_team_id,g.away_team_id,g.status,getattr(g,"status_text",""))
+                               for g in dataset("schedule").itertuples())
+                      schedule={}
+                      regular=set()
+                      for gid,tip,h,a,status,label in seq:
+                          gid=str(gid).zfill(10)
+                          if gid[:3] not in ("002","004","005","006") or gid[3:5]!=str(year-1)[-2:]:
+                              continue
+                          if re.search("postpon|cancel|ppd|if necessary",str(label),re.I) and str(status)!="3":
+                              continue
+                          state=str(status).lower()
+                          final=state.startswith("final") or state in ("3","3.0","completed","closed","complete","finished","status_final")
+                          if str(h) not in teams or str(a) not in teams or pd.isna(tip):
+                              need(not final,"Match terminé sans équipes ou date")
+                              continue
+                          if gid.startswith("002"):
+                              regular.add(gid)
+                          f=fixture(gid,tip,h,a)
+                          if pd.Timestamp(f["tip"])<=now:
+                              need(gid not in schedule,"Match en double")
+                              schedule[gid]=(f,final)
+                      need(len(regular)>=800,"Couverture saison insuffisante")
+                      need(len(schedule)>0 and (any(x[1] for x in schedule.values()) or today.month==10),"Calendrier incomplet")
+                      return schedule, ("NBA" if suffix else "Billmill")
+                  except Exception as e:
+                      print("Calendrier",suffix,e)
+              raise RuntimeError("Calendrier non vérifiable")
+
+          def box(f,names):
+              data=json.loads(get(cdn+"liveData/boxscore/boxscore_"+f["game_id"]+".json"))["game"]
+              need(data["gameId"]==f["game_id"] and int(data["gameStatus"])==3,"Non terminé")
+              rows=[]; scores=[]
+              for key,tid in [("homeTeam",f["home_team_id"]),("awayTeam",f["away_team_id"])]:
+                  side=data[key]
+                  need(ident(side["teamId"])==tid,"Équipe inattendue")
+                  scores.append(count(side["score"]))
+                  for p in side["players"]:
+                      pid=ident(p["personId"])
+                      if p.get("name"):
+                          names[pid]=p["name"]
+                      if str(p["played"]).lower() not in ("1","true"):
+                          continue
+                      s=p["statistics"]
+                      m=re.fullmatch(r"PT(?:(\d+)M)?(?:([\d.]+)S)?",s["minutes"])
+                      minutes=int(m[1] or 0)+float(m[2] or 0)/60
+                      if minutes>0:
+                          rows.append(line(pid,tid,minutes,[s[k] for k in ("points","reboundsTotal","assists","threePointersMade","steals","blocks")]))
+              return check_game(dict(f,rows=rows,scores=scores,source="NBA"))
+
+          def mirror(fixtures):
+              p,t,done=[dataset(n) for n in ("player_game_logs","team_game_logs","games")]
+              for df in (p,t,done):
+                  df["game_id"]=df.game_id.astype(str).str.zfill(10)
+              points={(g.game_id,ident(g.team_id)):count(g.pts) for g in t.itertuples()}
+              valid=set(done.game_id)
+              for gid,group in p.groupby("game_id"):
+                  if gid not in fixtures or gid not in valid:
+                      continue
+                  f=fixtures[gid]
+                  try:
+                      ids=[f["home_team_id"],f["away_team_id"]]
+                      rows=[]
+                      for r in group.to_dict("records"):
+                          need({ident(r["team_id"]),ident(r["opp_team_id"])}==set(ids),"Adversaire")
+                          if float(r["min"])>0:
+                              rows.append(line(r["player_id"],r["team_id"],float(r["min"]),[r[k] for k in fields]))
+                      yield check_game(dict(f,rows=rows,scores=[points[gid,i] for i in ids],source="Billmill"))
+                  except Exception as e:
+                      print("Rejet miroir",gid,e)
+
+          def roster(teams,names):
+              def validate(pairs):
+                  out={}
+                  for pid,tid in pairs:
+                      need(tid in teams and pid not in out,"Effectif ambigu")
+                      out[pid]=tid
+                  counts=Counter(out.values())
+                  need(set(counts)==set(teams) and min(counts.values())>=10 and max(counts.values())<=25,"Effectif incomplet")
+                  return out
+              try:
+                  from nba_api.stats.endpoints import playerindex
+                  df=playerindex.PlayerIndex(season=f"{year-1}-{str(year)[-2:]}",timeout=12).get_data_frames()[0]
+                  pairs=[]
+                  for r in df.itertuples():
+                      if str(r.TEAM_ID) in teams and str(r.ROSTER_STATUS) in ("1","1.0"):
+                          pid=ident(r.PERSON_ID)
+                          names[pid]=f"{r.PLAYER_FIRST_NAME} {r.PLAYER_LAST_NAME}"
+                          pairs.append((pid,ident(r.TEAM_ID)))
+                  return validate(pairs),str(today),"NBA PlayerIndex"
+              except Exception as e:
+                  print("PlayerIndex",e)
+              df=dataset("rosters_daily")
+              dates=pd.to_datetime(df.as_of_date).dt.date
+              day=dates.max()
+              need(0<=(today-day).days<=2,"Effectifs périmés")
+              return validate((ident(r.player_id),ident(r.team_id)) for r in df[dates==day].itertuples()),str(day),"Billmill"
+
+          def save(path,data):
+              path.parent.mkdir(parents=True,exist_ok=True)
+              path.write_text(json.dumps(data,ensure_ascii=False,separators=(",",":"),sort_keys=True),encoding="utf8")
+
+          def main():
+              from nba_api.stats.static import players,teams as clubs
+              teams={str(r["id"]):[r["abbreviation"],r["full_name"],"Est" if r["abbreviation"] in east_codes else "Ouest"] for r in clubs.get_teams()}
+              need(len(teams)==30,"30 équipes attendues")
+              names={str(r["id"]):r["full_name"] for r in players.get_players()}
+              namesfile=history/"names.json"
+              if namesfile.exists():
+                  names.update(json.loads(namesfile.read_text(encoding="utf8")))
+              schedule,cal=calendar(teams)
+              current,day,rs=roster(teams,names)
+              games={}
+              for path in history.glob("*/*.json"):
+                  g=json.loads(path.read_text(encoding="utf8"))
+                  games[g["game_id"]]=check_game(g)
+              final={k:f for k,(f,ok) in schedule.items() if ok}
+              need(all(k in schedule for k in games if k[3:5]==str(year-1)[-2:]),"Régression du calendrier")
+              missing=final.keys()-games.keys()
+              if len(missing)>12 or cal=="Billmill":
+                  try:
+                      for g in mirror(final):
+                          if games.get(g["game_id"],{}).get("source")!="NBA":
+                              games[g["game_id"]]=g
+                  except Exception as e:
+                      print("Miroir indisponible",e)
+              pending=[]
+              for k,(f,ok) in sorted(schedule.items(),reverse=True):
+                  age=now-pd.Timestamp(f["tip"])
+                  if not ok and age<timedelta(hours=3):
+                      continue
+                  if k in games and age>timedelta(hours=48) and not (today.weekday()==0 and now.hour==12 and age<timedelta(days=10)):
+                      continue
+                  try:
+                      games[k]=box(f,names)
+                  except Exception as e:
+                      print("Feuille",k,e)
+                      if k not in games and (ok or age>timedelta(hours=7)):
+                          pending.append(k)
+                          if len(pending)>5:
+                              break
+                  time.sleep(.25)
+              if pending:
+                  for g in mirror({k:final[k] for k in pending if k in final}):
+                      games[g["game_id"]]=g
+              need(not (set(pending)-games.keys()) and final.keys()<=games.keys(),f"Matchs à contrôler {pending}")
+              need(games,"Aucune feuille validée")
+              fetched=datetime.now(UTC).isoformat()
+              ordered=sorted(games.values(),key=lambda g:g["tip"],reverse=True)
+              ids=set(current)
+              for g in ordered:
+                  ids.update(p["player_id"] for p in g["rows"])
+                  save(history/str(2001+int(g["game_id"][3:5]))/(g["game_id"]+".json"),g)
+              names={i:names[i] for i in ids if names.get(i)}
+              save(namesfile,names)
+              save(history/"rosters"/(day+".snapshot"),current)
+              meta=dict(fetched=fetched,generated=datetime.now(UTC).isoformat(),day=day,roster=rs,calendar=cal,
+                        sources=dict(Counter(g["source"] for g in ordered)),missingNames=len(ids)-len(names))
+              save(Path("site/data.json"),dict(meta=meta,teams=teams,names=names,current=current,games=ordered))
+              print(meta)
+
+          if __name__=="__main__":
+              main()
+          NBA_END
+          fi
+          if [ ! -e test_build.py ]; then
+          cat > test_build.py <<'NBA_END'
+          import unittest,json
+          from unittest.mock import patch
+          import build as b
+
+          class Checks(unittest.TestCase):
+              def test_dd_td(self):
+                  for stats,expected in [([30,1,1,10,0,0],(0,0)),([2,10,3,0,10,1],(1,0)),([10,1,12,0,1,10],(1,1))]:
+                      r=b.line(1,1,1,stats)
+                      self.assertEqual((r["dd2"],r["td3"]),expected)
+
+              def test_invalid(self):
+                  for m,v in [(0,2),(5,-1),(5,None)]:
+                      with self.assertRaises((ValueError,TypeError)):
+                          b.line(1,1,m,[v,0,0,0,0,0])
+
+              def test_official(self):
+                  f=b.fixture('0022600001','2026-12-01T01:00Z',1,2)
+                  self.assertEqual(f['game_date'],'2026-11-30')
+                  game=dict(gameId=f['game_id'],gameStatus=3)
+                  for t,side in enumerate(['homeTeam','awayTeam'],1):
+                      ps=[dict(personId=t*10+i,played='1',statistics=dict(minutes='PT48M00.00S',points=20+t,assists=0,reboundsTotal=2,threePointersMade=2,steals=0,blocks=1)) for i in range(5)]
+                      ps.append(dict(personId=t*10+5,played='0'))
+                      game[side]=dict(teamId=t,score=5*(20+t),players=ps)
+                  with patch.object(b,'get',return_value=json.dumps(dict(game=game))):
+                      g=b.box(f,{})
+                  self.assertEqual(len(g['rows']),10)
+                  g['scores'][0]+=1
+                  with self.assertRaises(ValueError): b.check_game(g)
+                  g['scores'][0]-=1
+                  g['rows'][1]['player_id']=g['rows'][0]['player_id']
+                  with self.assertRaises(ValueError): b.check_game(g)
+          NBA_END
+          fi
+          if [ ! -e test.cjs ]; then
+          cat > test.cjs <<'NBA_END'
+          const summary=require('./site/app.js'),assert=require('node:assert/strict')
+          const a=summary([30,20,10,15,0],20)
+          assert.deepEqual(a.values.slice(0,8),[15,.4,2,15,75,0,30,17.5])
+          assert.equal(a.values[8],10)
+          assert.equal(summary([1,1,1],1).streak,'≥ 3')
+          assert.equal(summary([1,1,1],1).values[8],0)
+          assert.equal(summary([],1).values[0],null)
+          assert.equal(summary([0],1).values[7],null)
+          assert.equal(summary([0,5,4,0],1).values[3],2)
+          assert.equal(summary([0,5,4,0],1).streak,'0')
+          console.log('Calculs validés')
+          NBA_END
+          fi
+          if [ ! -e site/index.html ]; then
+          cat > site/index.html <<'NBA_END'
+          <!doctype html>
+          <html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>NBA Matrix · Forme des joueurs</title>
+          <style>
+          *{box-sizing:border-box}body{margin:0;background:#090e16;color:#f2f5fc;font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums;--line:#253146;--mint:#54e4b7;--dim:#a4b1c6}
+          main{width:min(1220px,94%);margin:auto;padding:22px 0 65px}
+          header,.flex,.row,.top{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+          header,.top{justify-content:space-between}header{border-bottom:1px solid var(--line);padding-bottom:18px}
+          .brand{font-size:19px;font-weight:950;letter-spacing:1px;font-style:italic}.brand span{color:#ff9958}
+          #status,.tag{font-size:12px;font-weight:700;color:var(--mint);background:#102e2a;padding:6px 11px;border-radius:20px}
+          h1,h2,h3,p{margin:0}h1{font-size:clamp(29px,4vw,47px);letter-spacing:-.05em;line-height:1.2}
+          .hero{margin:26px 0 20px}.hero p,small,footer,label,.sub{color:var(--dim);font-size:13px}
+          .hero p{margin-top:7px}.panel,dialog{background:#111a28;border:1px solid var(--line);border-radius:16px;padding:18px}
+          .grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+          input,select,button{color:inherit;background:#0a111d;border:1px solid #30405a;border-radius:9px;font:inherit;min-width:0;padding:10px;cursor:pointer}
+          input,select{width:100%;margin-top:5px;color:white;font-size:15px;color-scheme:dark}input{cursor:text}
+          button:hover,select:hover{border-color:var(--mint)}button:focus-visible{outline:2px solid #fff}
+          .active{color:#081720;background:var(--mint);font-weight:750;border-color:transparent}
+          #cuts{margin-top:16px;gap:6px}#cuts button{padding:7px 13px}#cuts input{width:84px;margin:0}
+          #bar{margin:24px 0 10px}h2{font-size:21px;letter-spacing:-.5px}
+          .row{width:100%;text-align:left;background:#111a28;margin:7px 0;padding:14px;display:grid;grid-template-columns:28px minmax(155px,1fr) minmax(300px,2fr) 80px 84px 66px;gap:10px}
+          .row b,.cell{display:block;font-size:16px}.row>*{min-width:0;overflow-wrap:anywhere}
+          .rank{color:#8495b1}.strip{display:flex;gap:4px}.cell{text-align:center;border-radius:6px;background:#1a2537;color:#9daac0;padding:9px 0;flex:1;font-size:14px;font-weight:700}
+          .hit{background:#123d36;color:#71f4c8}.miss{background:#3c2729;color:#ffaf88}
+          #more{margin:16px auto;display:block}[hidden]{display:none!important}
+          footer{padding-top:18px;border-top:1px solid var(--line);margin-top:20px;overflow-wrap:anywhere}summary{cursor:pointer;color:#d9e3f5}footer p{margin:9px 0}
+          dialog{background:#101927;color:inherit;width:min(940px,97%);max-width:97%;max-height:92dvh;overflow:auto;overflow-wrap:anywhere}
+          dialog::backdrop{background:#030810df}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(95px,1fr));gap:7px;margin:15px 0}.kpis div,.game{background:#192437;padding:10px;border-radius:9px}.kpis b{display:block;font-size:18px}
+          .game{margin:6px 0;display:grid;grid-template-columns:2fr repeat(8,1fr);align-items:center;gap:5px;text-align:center}.game span:first-child{text-align:left}.game small{display:block;font-size:11px}
+          svg{display:block;width:100%;max-height:210px}h3{margin:16px 0 7px;font-size:16px}a{color:var(--mint)}
+          @media(max-width:930px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.row{grid-template-columns:24px 1fr repeat(3,70px)}.strip{grid-column:1/-1;grid-row:2}.game{grid-template-columns:repeat(8,1fr)}.game span:first-child{grid-column:1/-1}}
+          @media(max-width:570px){main{width:94%}.panel,dialog,.row{padding:11px}.row{grid-template-columns:repeat(3,1fr);gap:7px}.rank{display:none}.who{grid-column:1/-1}.cell{font-size:12px}.grid{gap:9px}input,select{padding:9px 5px;font-size:16px}.game{grid-template-columns:repeat(4,1fr)}.hero{margin:19px 0}.strip{gap:3px}#status{font-size:11px}#cuts button{padding:7px 10px}.brand{font-size:16px}}
+          </style>
+          <main>
+          <header><div class="brand"><span>◉ NBA</span> MATRIX</div><div id="status">Chargement…</div></header>
+          <div class="hero top"><div><h1>Forme des joueurs</h1><p id="subtitle">Dernières apparitions · M1 est le match le plus récent</p></div><div class="flex"><button id="five">5 matchs</button><button id="ten" class="active">10 matchs</button></div></div>
+          <section class="panel">
+          <div class="grid">
+          <label>Conférence<select id="conf"><option value="">Est et Ouest</option><option>Est</option><option>Ouest</option></select></label>
+          <label>Équipe<select id="team"></select></label>
+          <label>Rechercher<input id="search" type="search" placeholder="Nom ou ID NBA"></label>
+          <label>Joueur<select id="player"></select></label>
+          <label>Statistique<select id="stat"></select></label>
+          <label>Classement<select id="sort"><option>Moyenne</option><option>Fréquence</option><option>Série</option><option>Médiane</option><option>Total</option><option>Minimum</option><option>Maximum</option><option>Tendance</option><option>Écart-type croissant</option></select></label>
+          <label>Effectifs<select id="pool"><option>Actuels</option><option>Tout l’historique</option></select></label>
+          <label>Échantillon<select id="full"><option>Tous les joueurs</option><option>Période complète</option></select></label>
+          </div>
+          <div class="flex" id="cuts"></div>
+          </section>
+          <div class="top" id="bar"><h2 id="title"></h2><small id="legend"></small></div>
+          <div id="list"></div><button hidden id="more">Afficher la suite</button>
+          <footer><p id="dates"></p><details><summary>Sources et méthode de calcul</summary>
+          <p id="source"></p>
+          <p>Seules les apparitions avec temps de jeu positif sont retenues, toutes équipes confondues. Le filtre équipe utilise l’effectif du jour indiqué ou, pour un ancien joueur, sa dernière équipe connue. Les cases grises ne sont pas comptées.</p>
+          <p>Une réussite correspond à une valeur supérieure ou égale au seuil. La série part de M1 et s’arrête au premier échec. Le signe ≥ indique que toute la fenêtre est réussie. Les fréquences observées ne prédisent pas le prochain match.</p>
+          <p>Régularité mesurée par l’écart-type sur la population observée. Plus il est faible, plus les valeurs sont proches de la moyenne. La tendance compare la moyenne des matchs les plus récents à celle des plus anciens, à effectif égal, en ignorant le match central si nécessaire.</p>
+          <p>DD et TD comptent au moins deux ou trois catégories à 10 parmi points, rebonds, passes, interceptions et contres. Un TD compte aussi comme DD. Les scores commencent par l’équipe du joueur. Les dates sportives suivent New York, les heures de mise à jour suivent Paris.</p></details></footer>
+          </main>
+          <dialog id="detail"><div class="top"><h2 id="name"></h2><button id="close" aria-label="Fermer">Fermer ×</button></div><div id="body"></div></dialog>
+          <script src="app.js"></script></html>
+          NBA_END
+          fi
+          if [ ! -e site/app.js ]; then
+          cat > site/app.js <<'NBA_END'
+          'use strict';
+          const stats={
+           pts:['Points','PTS',10,15,20,25,30,35,40],reb:['Rebonds','REB',3,5,7,10,12,15],
+           ast:['Passes décisives','PAS',3,5,7,10,12],fg3m:['Paniers à 3 points','3PT',1,2,3,4,5],
+           stl:['Interceptions','INT',1,2,3],blk:['Contres','CTR',1,2,3],
+           dd2:['Double-double','DD',1],td3:['Triple-double','TD',1]
+          };
+          const $=id=>document.getElementById(id),keys=Object.keys(stats);
+          const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+          const norm=x=>x.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+          const fmt=x=>x==null?'—':x.toLocaleString('fr-FR',{maximumFractionDigits:2});
+          const avg=a=>a.reduce((s,x)=>s+x,0)/a.length;
+          const pct=(v,t)=>v.length?Math.round(v.filter(x=>x>=t).length*100/v.length)+' %':'—';
+          function summary(v,t){
+           const n=v.length;
+           if(!n)return {values:Array(9).fill(null),streak:'—'};
+           const a=v.slice().sort((x,y)=>x-y),m=avg(a),h=Math.floor(n/2);
+           const i=v.findIndex(x=>x<t),run=i<0?n:i;
+           const delta=h?avg(v.slice(0,h))-avg(v.slice(-h)):null;
+           const sd=n>1?Math.sqrt(avg(v.map(x=>(x-m)**2))):null;
+           return {values:[m,v.filter(x=>x>=t).length/n,run,(a[Math.floor((n-1)/2)]+a[h])/2,a.reduce((s,x)=>s+x,0),a[0],a[n-1],delta,sd],
+           streak:(i<0?'≥ ':'')+run};
+          }
+          let data,people,rows,limit=30,n=10,key='pts',cut=20;
+          const time=x=>new Date(x).toLocaleString('fr-FR',{timeZone:'Europe/Paris',dateStyle:'short',timeStyle:'short'});
+          const date=x=>x.split('-').reverse().join('/');
+          function options(el,items,all){
+           const prev=el.value;
+           el.replaceChildren();
+           if(all)el.add(new Option(all,''));
+           for(const [id,name] of items)el.add(new Option(name,id));
+           if(items.some(([id])=>id===prev))el.value=prev;
+          }
+          function init(d){
+           data=d;
+           const {meta:m,teams,names,current,games}=d;
+           const map=new Map();
+           function person(id,team){
+            if(!map.has(id))map.set(id,{id,name:names[id]||'NBA #'+id,team:current[id]||team,games:[]});
+            return map.get(id);
+           }
+           for(const [id,t] of Object.entries(current))person(id,t);
+           for(const g of games)for(const r of g.rows)person(r.player_id,r.team_id).games.push({g,r});
+           people=[...map.values()].sort((a,b)=>a.name.localeCompare(b.name));
+           const latest=games[0];
+           function freshness(){
+           const old=Date.now()-Date.parse(m.fetched)>12*3600000;
+           $('status').textContent=m.demo?'DÉMO · DONNÉES FICTIVES':old?'Actualisation en retard':'Contrôles réussis';
+           if(old||m.demo)$('status').style.cssText='color:#ffc18a;background:#382319';
+           }
+           freshness();setInterval(freshness,60000);
+           $('subtitle').textContent=Object.keys(current).length+' joueurs en effectif · '+Object.keys(teams).length+' équipes · '+games.length+' matchs intégrés';
+           $('dates').textContent=`Collecte ${time(m.fetched)} · Génération ${time(m.generated)} · Dernier match ${date(latest.game_date)} (${teams[latest.away_team_id][0]} – ${teams[latest.home_team_id][0]}) · Effectifs du ${date(m.day)}`;
+           $('source').textContent=`Calendrier ${m.calendar} · Effectifs ${m.roster} · Feuilles ${Object.entries(m.sources).map(([k,v])=>k+' '+v).join(' / ')} · ${m.missingNames} noms manquants`;
+           options($('stat'),keys.map(k=>[k,stats[k][0]]));
+           for(const id of ['team','conf','search','pool'])$(id).oninput=filter;
+           for(const id of ['sort','player','full'])$(id).onchange=rank;
+           $('stat').onchange=()=>{key=$('stat').value;cut=stats[key][key==='pts'?4:2];cuts();rank()};
+           for(const [id,size] of [['five',5],['ten',10]])$(id).onclick=()=>{
+           n=size;$('five').classList.toggle('active',n===5);$('ten').classList.toggle('active',n===10);rank()};
+           $('close').onclick=()=>$('detail').close();
+           $('more').onclick=()=>{limit+=30;render()};
+           cuts();filter();
+          }
+          function cuts(){
+           const box=$('cuts');box.innerHTML='<small>Seuil inclus</small>';
+           const choices=stats[key].slice(2);
+           for(const v of choices){
+           const b=document.createElement('button');b.textContent=v+'+';b.className=cut===v?'active':'';
+           b.onclick=()=>{cut=v;cuts();rank()};box.append(b);
+           }
+           if(choices.length>1){
+           box.insertAdjacentHTML('beforeend','<small>ou</small><input type="number" id="custom" min="0" max="999" required placeholder="Autre" aria-label="Seuil personnalisé"><button id="apply">Appliquer</button>');
+           if(!choices.includes(cut))$('custom').value=cut;
+           $('apply').onclick=()=>{if($('custom').reportValidity()){cut=Number($('custom').value);cuts();rank()}};
+           $('custom').onkeydown=e=>{if(e.key==='Enter')$('apply').click()};
+           }
+          }
+          let group=[];
+          function filter(){
+           const c=$('conf').value,q=norm($('search').value.trim());
+           const clubs=Object.entries(data.teams).filter(([,v])=>!c||v[2]===c).map(([id,v])=>[id,v[1]]).sort((a,b)=>a[1].localeCompare(b[1]));
+           options($('team'),clubs,'Toutes les équipes');
+           group=people.filter(p=>(!c||data.teams[p.team][2]===c)&&(!$('team').value||p.team===$('team').value)&&($('pool').selectedIndex||data.current[p.id])&&norm(p.name+' '+p.id).includes(q));
+           $('player').value='';options($('player'),group.map(p=>[p.id,p.name+' · '+data.teams[p.team][0]]),'Tous les joueurs');rank();
+          }
+          function rank(){
+           const sort=$('sort').selectedIndex;
+           rows=group.filter(p=>(!$('player').value||p.id===$('player').value)&&(!$('full').selectedIndex||p.games.length>=n)).map(p=>{
+           const v=p.games.slice(0,n).map(x=>x.r[key]);return {p,v,...summary(v,cut)};
+           }).sort((a,b)=>{
+           const x=a.values[sort],y=b.values[sort];
+           return (x==null)-(y==null)||(sort===8?x-y:y-x)||b.v.length-a.v.length;
+           });
+           limit=30;render();
+          }
+          function render(){
+           $('title').textContent=stats[key][0]+' · '+rows.length+' joueur'+(rows.length===1?'':'s');
+           $('legend').innerHTML=`M1 → M${n} · <span style="color:#71f4c8">≥ ${cut}</span> / <span style="color:#ffaf88">&lt; ${cut}</span> · Fréquences historiques`;
+           const sort=$('sort').selectedIndex,ix=[1,2].includes(sort)?0:sort;
+           $('list').innerHTML=rows.slice(0,limit).map(({p,v,values,streak},i)=>`<button class="row"><span class="rank">${i+1}</span><span class="who"><b>${esc(p.name)}</b><small>${data.teams[p.team][0]} · ${v.length}/${n} matchs</small></span><span class="strip">${Array.from({length:n},(_,j)=>`<span class="cell ${j>=v.length?'':v[j]>=cut?'hit':'miss'}">${v[j]??'–'}</span>`).join('')}</span><span><small>${ix===8?'Écart-type':$('sort').options[ix].text}</small><b>${fmt(values[ix])}</b></span><span><small>${cut}+ atteints</small><b>${pct(v,cut)}</b></span><span><small>Série</small><b>${streak}</b></span></button>`).join('')||'<p>Aucun joueur pour ces filtres.</p>';
+           [...$('list').children].forEach((el,i)=>{if(rows[i])el.onclick=()=>show(rows[i])});
+           $('more').hidden=rows.length<=limit;
+          }
+          function chart(v){
+           const a=v.slice().reverse(),max=Math.max(...a,cut,1),y=x=>155-122*x/max;
+           const x=i=>a.length===1?305:31+i*548/(a.length-1);
+           return `<svg viewBox="0 0 610 190" role="img" aria-label="Évolution du plus ancien au plus récent"><line x1="10" x2="600" y1="${y(cut)}" y2="${y(cut)}" stroke="#f8a566" stroke-dasharray="6 5"/><polyline fill="none" stroke="#69b7ff" stroke-width="3" points="${a.map((z,i)=>x(i)+','+y(z)).join(' ')}"/>${a.map((z,i)=>`<circle cx="${x(i)}" cy="${y(z)}" r="6" fill="${z>=cut?'#54e4b7':'#ff9958'}"/><g text-anchor="middle" fill="#eee" font-size="18"><text x="${x(i)}" y="${y(z)-12}">${z}</text><text x="${x(i)}" y="184">M${a.length-i}</text></g>`).join('')}</svg>`;
+          }
+          function show({p,v,values:s,streak}){
+           $('name').textContent=p.name+' · '+data.teams[p.team][0];
+           const thresholds=[...new Set([...stats[key].slice(2),cut])].sort((a,b)=>a-b);
+           $('body').innerHTML=`<small>ID NBA ${p.id} · ${stats[key][0]} · ${v.length} apparition(s) sur ${n}</small>`+(v.length?`
+           <div class="kpis">${[['Total',s[4]],['Moyenne',s[0]],['Médiane',s[3]],['Min / Max',s[5]+' / '+s[6]],['Écart-type',s[8]],['Tendance',(s[7]>0?'+':'')+fmt(s[7])],['Série '+cut+'+',streak]].map(([l,z])=>`<div><small>${l}</small><b>${fmt(z)}</b></div>`).join('')}</div>
+           ${chart(v)}<small>Du plus ancien au plus récent · Pointillés à ${cut} · Tendance en unités par match</small>
+           <h3>Fréquences historiques</h3><div class="flex">${thresholds.map(t=>`<button class="${t===cut?'active':''}" data-cut="${t}">${t}+ · ${v.filter(x=>x>=t).length}/${v.length} · ${pct(v,t)}</button>`).join('')}</div>
+           <h3>Feuilles de match</h3>${p.games.slice(0,n).map(({g,r},i)=>{
+           const h=r.team_id===g.home_team_id,opp=data.teams[h?g.away_team_id:g.home_team_id][0],sec=Math.round(r.min*60);
+           return `<div class="game"><span>M${i+1} · ${data.teams[r.team_id][0]} ${h?'c.':'@'} ${opp}<small>${date(g.game_date)} · ${h?g.scores.join('–'):g.scores.slice().reverse().join('–')} · ${Math.floor(sec/60)}:${String(sec%60).padStart(2,'0')} · ${g.source}</small></span>${keys.map(k=>`<span class="${k===key?r[k]>=cut?'hit':'miss':''}"><small>${stats[k][1]}</small>${r[k]}</span>`).join('')}</div>`;
+           }).join('')}`:'<p>Aucune apparition enregistrée.</p>');
+           document.querySelectorAll('[data-cut]').forEach(b=>b.onclick=()=>{cut=Number(b.dataset.cut);cuts();rank();show(rows.find(x=>x.p.id===p.id))});
+           if(!$('detail').open){$('detail').showModal();$('detail').scrollTop=0}
+          }
+          if(typeof module!=='undefined')module.exports=summary;
+          else (window.fixture?Promise.resolve(window.fixture):fetch('./data.json',{cache:'no-store'}).then(r=>r.json())).then(init).catch(e=>{console.error(e);$('status').textContent='Données indisponibles · vérifier la collecte'});
+          NBA_END
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: pip install 'pandas>=2.2,<3' pyarrow nba_api tzdata
+      - run: |
+          python -m unittest -v
+          node test.cjs
+      - name: Collecter les données et contrôler les feuilles
+        shell: bash
+        run: |
+          set -o pipefail
+          python -u build.py 2>&1 | tee collecte.log
+      - name: Rapport de collecte
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostic-nba
+          path: collecte.log
+          retention-days: 7
+      - name: Conserver les feuilles validées
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add history build.py test_build.py test.cjs site/index.html site/app.js
+          if ! git diff --cached --quiet; then
+            git commit -m "NBA | Historique et effectifs"
+            git push
+          fi
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  publish:
+    needs: collect
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
